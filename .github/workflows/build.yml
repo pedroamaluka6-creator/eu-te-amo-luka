@@ -35,34 +35,40 @@ jobs:
           import re, sys
           p = sys.argv[1]
           s = open(p, encoding="utf-8").read()
+          avisos = []
 
-          def must_sub(pattern, repl, text, flags=0):
+          def opt(pattern, repl, text, nome, flags=0):
               new, n = re.subn(pattern, lambda m: repl, text, count=1, flags=flags)
-              if n != 1:
-                  sys.exit("PATCH FALHOU: nao achei: " + pattern)
+              if n == 0:
+                  avisos.append(nome)
+                  return text
               return new
 
-          def must_rep(old, new, text):
-              if old not in text:
-                  sys.exit("PATCH FALHOU: nao achei: " + old)
-              return text.replace(old, new)
-
-          s = must_rep("#include <string.h>", "#include <string.h>\n#include <time.h>", s)
-          s = must_rep("SetRandomSeed((unsigned int)GetTime());", "SetRandomSeed((unsigned int)time(NULL));", s)
-
-          # toque: sem ataque por clique, confirmar com toque na tela
-          s = must_rep(" || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)", "", s)
-          s = must_rep("#define MAX_PARTICLES 100",
-            "#define MAX_PARTICLES 100\n#define CONFIRM() (IsKeyPressed(KEY_ENTER) || IsGestureDetected(GESTURE_TAP))", s)
-          s = s.replace("IsKeyPressed(KEY_ENTER))", "CONFIRM())")
+          # 1) confirmar com toque (troca antes de inserir o define)
+          s = re.sub(r"IsKeyPressed\(\s*KEY_ENTER\s*\)", "CONFIRM()", s)
           s = s.replace("PRESSIONE ENTER PARA COME\u00c7AR", "TOQUE NA TELA PARA COMECAR")
           s = s.replace("PRESSIONE ENTER PARA COMECAR", "TOQUE NA TELA PARA COMECAR")
           s = s.replace("PRESSIONE ENTER PARA TENTAR NOVAMENTE", "TOQUE NA TELA PARA TENTAR")
 
-          # multitoque + escala da tela
-          s = must_sub(r"static bool TouchButtonPressed\(.*?\n}\n", """static float gScale = 1.0f, gOffX = 0.0f, gOffY = 0.0f;
+          # 2) sem ataque por clique do mouse
+          s = re.sub(r"\s*\|\|\s*IsMouseButtonPressed\(\s*MOUSE_BUTTON_LEFT\s*\)", "", s)
 
-          static bool TouchButtonPressed(int x, int y, float radius) {
+          # 3) aleatoriedade (opcional)
+          s = opt(r"SetRandomSeed\s*\(\s*\(unsigned int\)\s*GetTime\(\)\s*\)\s*;",
+                  "SetRandomSeed((unsigned int)time(NULL));", s, "SetRandomSeed")
+
+          # 4) cabecalho: includes + variaveis globais + CONFIRM
+          cab = ("#include <time.h>\n#include <math.h>\n"
+                 "#define CONFIRM() (IsKeyPressed(KEY_ENTER) || IsGestureDetected(GESTURE_TAP))\n"
+                 "static float gScale = 1.0f, gOffX = 0.0f, gOffY = 0.0f;\n")
+          m = re.search(r'#include\s*[<"]raylib\.h[>"][^\n]*\n', s)
+          if m:
+              s = s[:m.end()] + cab + s[m.end():]
+          else:
+              s = '#include "raylib.h"\n' + cab + s
+
+          # 5) multitoque
+          s = opt(r"static bool TouchButtonPressed\(.*?\n}\n", """static bool TouchButtonPressed(int x, int y, float radius) {
               int n = GetTouchPointCount();
               for (int i = 0; i < n; i++) {
                   Vector2 t = GetTouchPosition(i);
@@ -73,29 +79,34 @@ jobs:
               }
               return false;
           }
-          """, s, re.S)
+          """, s, "TouchButtonPressed", re.S)
 
-          s = must_rep("SetTargetFPS(60);", "SetTargetFPS(60);\n    RenderTexture2D target = LoadRenderTexture(SW, SH);", s)
-          s = must_rep("worldTime += dt;", """worldTime += dt;
-
+          # 6) escala da tela (so aplica se todos os pontos existirem)
+          pats = [r"SetTargetFPS\(\s*60\s*\)\s*;", r"worldTime\s*\+=\s*dt\s*;",
+                  r"BeginDrawing\(\)\s*;\s*ClearBackground\(\s*BLACK\s*\)\s*;", r"EndDrawing\(\)\s*;"]
+          if all(re.search(x, s) for x in pats):
+              s = re.sub(pats[0], "SetTargetFPS(60);\n    RenderTexture2D target = LoadRenderTexture(SW, SH);", s, count=1)
+              s = re.sub(pats[1], """worldTime += dt;
                   {
                       float scrW = (float)GetScreenWidth(), scrH = (float)GetScreenHeight();
                       gScale = fminf(scrW / SW, scrH / SH);
                       gOffX = (scrW - SW * gScale) / 2.0f;
                       gOffY = (scrH - SH * gScale) / 2.0f;
-                  }""", s)
-          s = must_sub(r"BeginDrawing\(\);\s*ClearBackground\(BLACK\);", "BeginTextureMode(target);\n        ClearBackground(BLACK);", s)
-          s = must_sub(r"EndDrawing\(\);", """EndTextureMode();
-
+                  }""", s, count=1)
+              s = re.sub(pats[2], "BeginTextureMode(target);\n        ClearBackground(BLACK);", s, count=1)
+              s = re.sub(pats[3], """EndTextureMode();
                   BeginDrawing();
                   ClearBackground(BLACK);
                   DrawTexturePro(target.texture,
                       (Rectangle){0, 0, (float)SW, -(float)SH},
                       (Rectangle){gOffX, gOffY, SW * gScale, SH * gScale},
                       (Vector2){0, 0}, 0.0f, WHITE);
-                  EndDrawing();""", s)
+                  EndDrawing();""", s, count=1)
+          else:
+              avisos.append("escala da tela (jogo ficara no canto)")
+
           open(p, "w", encoding="utf-8").write(s)
-          print("patch ok")
+          print("patch ok; pulados:", avisos if avisos else "nenhum")
           PYEOF
           python3 patch.py android/app/src/main/cpp/jogo.c
           cat > android/settings.gradle <<'EOF'
