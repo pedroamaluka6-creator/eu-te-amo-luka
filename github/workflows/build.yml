@@ -1,0 +1,173 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Instalar SDK, NDK e CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Montar projeto Android
+        run: |
+          set -e
+          mkdir -p android/app/src/main/cpp
+          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git android/app/src/main/cpp/raylib
+          cp jogo.c android/app/src/main/cpp/jogo.c
+          cat > patch.py <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
+
+          def must_sub(pattern, repl, text, flags=0):
+              new, n = re.subn(pattern, lambda m: repl, text, count=1, flags=flags)
+              if n != 1:
+                  sys.exit("PATCH FALHOU: nao achei: " + pattern)
+              return new
+
+          def must_rep(old, new, text):
+              if old not in text:
+                  sys.exit("PATCH FALHOU: nao achei: " + old)
+              return text.replace(old, new)
+
+          s = must_rep("#include <string.h>", "#include <string.h>\n#include <time.h>", s)
+          s = must_rep("SetRandomSeed((unsigned int)GetTime());", "SetRandomSeed((unsigned int)time(NULL));", s)
+
+          # toque: sem ataque por clique, confirmar com toque na tela
+          s = must_rep(" || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)", "", s)
+          s = must_rep("#define MAX_PARTICLES 100",
+            "#define MAX_PARTICLES 100\n#define CONFIRM() (IsKeyPressed(KEY_ENTER) || IsGestureDetected(GESTURE_TAP))", s)
+          s = s.replace("IsKeyPressed(KEY_ENTER))", "CONFIRM())")
+          s = s.replace("PRESSIONE ENTER PARA COME\u00c7AR", "TOQUE NA TELA PARA COMECAR")
+          s = s.replace("PRESSIONE ENTER PARA COMECAR", "TOQUE NA TELA PARA COMECAR")
+          s = s.replace("PRESSIONE ENTER PARA TENTAR NOVAMENTE", "TOQUE NA TELA PARA TENTAR")
+
+          # multitoque + escala da tela
+          s = must_sub(r"static bool TouchButtonPressed\(.*?\n}\n", """static float gScale = 1.0f, gOffX = 0.0f, gOffY = 0.0f;
+
+          static bool TouchButtonPressed(int x, int y, float radius) {
+              int n = GetTouchPointCount();
+              for (int i = 0; i < n; i++) {
+                  Vector2 t = GetTouchPosition(i);
+                  t.x = (t.x - gOffX) / gScale;
+                  t.y = (t.y - gOffY) / gScale;
+                  if (CheckCollisionPointCircle(t, (Vector2){(float)x, (float)y}, radius))
+                      return true;
+              }
+              return false;
+          }
+          """, s, re.S)
+
+          s = must_rep("SetTargetFPS(60);", "SetTargetFPS(60);\n    RenderTexture2D target = LoadRenderTexture(SW, SH);", s)
+          s = must_rep("worldTime += dt;", """worldTime += dt;
+
+                  {
+                      float scrW = (float)GetScreenWidth(), scrH = (float)GetScreenHeight();
+                      gScale = fminf(scrW / SW, scrH / SH);
+                      gOffX = (scrW - SW * gScale) / 2.0f;
+                      gOffY = (scrH - SH * gScale) / 2.0f;
+                  }""", s)
+          s = must_sub(r"BeginDrawing\(\);\s*ClearBackground\(BLACK\);", "BeginTextureMode(target);\n        ClearBackground(BLACK);", s)
+          s = must_sub(r"EndDrawing\(\);", """EndTextureMode();
+
+                  BeginDrawing();
+                  ClearBackground(BLACK);
+                  DrawTexturePro(target.texture,
+                      (Rectangle){0, 0, (float)SW, -(float)SH},
+                      (Rectangle){gOffX, gOffY, SW * gScale, SH * gScale},
+                      (Vector2){0, 0}, 0.0f, WHITE);
+                  EndDrawing();""", s)
+          open(p, "w", encoding="utf-8").write(s)
+          print("patch ok")
+          PYEOF
+          python3 patch.py android/app/src/main/cpp/jogo.c
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "EuTeAmo"
+          include ':app'
+          EOF
+          cat > android/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.2.2' apply false }
+          EOF
+          echo "org.gradle.jvmargs=-Xmx3g" > android/gradle.properties
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.eutamo.jogo'
+              compileSdk 34
+              ndkVersion '26.1.10909125'
+              defaultConfig {
+                  applicationId 'com.eutamo.jogo'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+              externalNativeBuild {
+                  cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' }
+              }
+          }
+          EOF
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+            <application android:label="Eu Te Amo Intensamente" android:hasCode="false">
+              <activity android:name="android.app.NativeActivity"
+                  android:exported="true"
+                  android:screenOrientation="landscape"
+                  android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                <meta-data android:name="android.app.lib_name" android:value="main" />
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > android/app/src/main/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(game C)
+          set(RL ${CMAKE_SOURCE_DIR}/raylib/src)
+          set(GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
+          add_library(main SHARED
+            ${CMAKE_SOURCE_DIR}/jogo.c
+            ${RL}/rcore.c ${RL}/rshapes.c ${RL}/rtextures.c ${RL}/rtext.c
+            ${RL}/rmodels.c ${RL}/raudio.c ${RL}/utils.c
+            ${GLUE}/android_native_app_glue.c)
+          target_compile_definitions(main PRIVATE PLATFORM_ANDROID GRAPHICS_API_OPENGL_ES2 __ANDROID__)
+          target_include_directories(main PRIVATE ${RL} ${RL}/external ${GLUE})
+          target_compile_options(main PRIVATE -std=gnu99 -ffunction-sections -funwind-tables -fstack-protector-strong -Wno-everything)
+          set_target_properties(main PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
+          target_link_libraries(main log android EGL GLESv2 OpenSLES m dl)
+          EOF
+
+      - name: Compilar APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EuTeAmoIntensamente-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
